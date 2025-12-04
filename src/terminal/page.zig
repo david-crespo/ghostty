@@ -3129,3 +3129,82 @@ test "Page verifyIntegrity zero cols" {
         page.verifyIntegrity(testing.allocator),
     );
 }
+
+test "Page concurrent hyperlink access (crash reproduction)" {
+    // Reproduces the crash from concurrent access to hyperlink_map.
+    //
+    // Production code paths that cause this race:
+    //
+    // WRITER (termio thread, holds renderer_state.mutex):
+    //   Termio.processOutput (src/termio/Termio.zig:657)
+    //     -> terminal stream processing
+    //     -> Page.setHyperlink (src/terminal/page.zig:1267)
+    //     -> hyperlink_map.getOrPut (WRITE)
+    //
+    // READER (main/apprt thread, does NOT hold mutex):
+    //   Surface.cursorPosCallback (src/Surface.zig:4322)
+    //     -> Surface.mouseRefreshLinks (src/Surface.zig:1503)
+    //     -> Surface.osc8URI (src/Surface.zig:4261)
+    //     -> Page.lookupHyperlink (src/terminal/page.zig:1123)
+    //     -> hyperlink_map.get (READ)
+    //
+    // The main thread reads from hyperlink_map without holding the mutex,
+    // while the termio thread writes to it. The hyperlink_map has no
+    // internal synchronization, causing data structure corruption.
+    //
+    // This test demonstrates the race by spawning concurrent threads.
+    // In debug builds, it typically panics due to integrity violations.
+
+    var page = try Page.init(.{
+        .cols = 20,
+        .rows = 20,
+    });
+    defer page.deinit();
+
+    const hyperlink_id = try page.insertHyperlink(.{
+        .id = .{ .implicit = 0 },
+        .uri = "https://example.com",
+    });
+
+    const Context = struct {
+        page: *Page,
+        hyperlink_id: hyperlink.Id,
+
+        // Simulates termio thread: setHyperlink -> getOrPut (write)
+        fn writer(ctx: @This()) void {
+            for (0..2000) |i| {
+                const x: size.CellCountInt = @intCast(i % ctx.page.size.cols);
+                const y: size.CellCountInt = @intCast((i / ctx.page.size.cols) % ctx.page.size.rows);
+                const rac = ctx.page.getRowAndCell(x, y);
+                ctx.page.setHyperlink(rac.row, rac.cell, ctx.hyperlink_id) catch {};
+                ctx.page.hyperlink_set.use(ctx.page.memory, ctx.hyperlink_id);
+            }
+        }
+
+        // Simulates main thread (Surface.osc8URI): lookupHyperlink -> get (read)
+        fn reader(ctx: @This()) void {
+            for (0..2000) |i| {
+                const x: size.CellCountInt = @intCast(i % ctx.page.size.cols);
+                const y: size.CellCountInt = @intCast((i / ctx.page.size.cols) % ctx.page.size.rows);
+                const rac = ctx.page.getRowAndCell(x, y);
+                if (rac.cell.hyperlink) {
+                    _ = ctx.page.lookupHyperlink(rac.cell);
+                }
+            }
+        }
+    };
+
+    const ctx = Context{
+        .page = &page,
+        .hyperlink_id = hyperlink_id,
+    };
+
+    // Spawn concurrent reader and writer threads
+    var threads: [4]std.Thread = undefined;
+    threads[0] = try std.Thread.spawn(.{}, Context.writer, .{ctx});
+    threads[1] = try std.Thread.spawn(.{}, Context.writer, .{ctx});
+    threads[2] = try std.Thread.spawn(.{}, Context.reader, .{ctx});
+    threads[3] = try std.Thread.spawn(.{}, Context.reader, .{ctx});
+
+    for (&threads) |*t| t.join();
+}
